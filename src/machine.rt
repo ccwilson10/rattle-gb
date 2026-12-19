@@ -1,0 +1,383 @@
+#![dialect(Rust)]
+
+use crate::cart::Cart;
+use crate::cpu::Bus;
+use crate::ppu::Ppu;
+
+pub const FRAME_CYCLES: u64 = 17556;
+
+pub struct Machine {
+    pub cart: Cart,
+    pub ppu: Ppu,
+    pub cycles: u64,
+    pub serial: Vec<u8>,
+    ram: [u8; 8192],
+    hram: [u8; 127],
+    sound: [u8; 48],
+    sound_on: bool,
+    ie: u8,
+    interrupts: u8,
+    div: u16,
+    tima: u8,
+    tma: u8,
+    tac: u8,
+    timer_delay: u8,
+    dma: u8,
+    dma_source: u8,
+    dma_pos: u16,
+    dma_delay: u8,
+    dma_blocked: bool,
+    sb: u8,
+    sc: u8,
+    serial_left: u16,
+    joy_select: u8,
+    buttons: u8,
+}
+
+impl Machine {
+    pub fn new(cart: Cart) -> Self {
+        Self {
+            cart,
+            ppu: Ppu::after_boot(),
+            cycles: 0,
+            serial: Vec::new(),
+            ram: [0; 8192],
+            hram: [0; 127],
+            sound: [0; 48],
+            sound_on: true,
+            ie: 0,
+            interrupts: 1,
+            div: 0xabcc,
+            tima: 0,
+            tma: 0,
+            tac: 0,
+            timer_delay: 0,
+            dma: 0xff,
+            dma_source: 0xff,
+            dma_pos: 160,
+            dma_delay: 0,
+            dma_blocked: false,
+            sb: 0,
+            sc: 0,
+            serial_left: 0,
+            joy_select: 0x30,
+            buttons: 0,
+        }
+    }
+
+    fn joy(&self) -> u8 {
+        let mut bits = 15;
+        if self.joy_select & 0x10 == 0 {
+            bits &= !self.buttons & 15;
+        }
+        if self.joy_select & 0x20 == 0 {
+            bits &= !(self.buttons >> 4);
+        }
+        bits | self.joy_select | 0xc0
+    }
+
+    pub fn set_buttons(&mut self, buttons: u8) {
+        let old = self.joy();
+        self.buttons = buttons;
+        if old & !self.joy() & 15 != 0 {
+            self.interrupts |= 16;
+        }
+    }
+
+    fn timer_bit(&self) -> u16 {
+        1 << match self.tac & 3 {
+            0 => 9,
+            1 => 3,
+            2 => 5,
+            _ => 7,
+        }
+    }
+
+    fn timer_signal(&self) -> bool {
+        self.tac & 4 != 0 && self.div & self.timer_bit() != 0
+    }
+
+    fn timer_edge(&mut self, old: bool) {
+        if old && !self.timer_signal() {
+            self.timer_fall();
+        }
+    }
+
+    fn timer_fall(&mut self) {
+        if self.timer_delay == 0 {
+            self.tima = self.tima.wrapping_add(1);
+            if self.tima == 0 {
+                self.timer_delay = 2;
+            }
+        }
+    }
+
+    pub fn peek(&self, addr: u16) -> u8 {
+        match addr {
+            0..=0x7fff => self.cart.rom(addr),
+            0x8000..=0x9fff => self.ppu.vram[(addr & 0x1fff) as usize],
+            0xa000..=0xbfff => self.cart.read_ram(addr),
+            0xc000..=0xfdff => self.ram[(addr & 0x1fff) as usize],
+            0xfe00..=0xfe9f => self.ppu.oam[(addr & 0xff) as usize],
+            0xff00 => self.joy(),
+            0xff01 => self.sb,
+            0xff02 => self.sc | 0x7e,
+            0xff04 => (self.div >> 8) as u8,
+            0xff05 => self.tima,
+            0xff06 => self.tma,
+            0xff07 => self.tac | 0xf8,
+            0xff0f => self.interrupts | 0xe0,
+            0xff26 => 0x70 | ((self.sound_on as u8) << 7),
+            0xff10..=0xff25 => {
+                let masks = [
+                    0x80, 0x3f, 0, 0xff, 0xbf, 0xff, 0x3f, 0, 0xff, 0xbf, 0x7f, 0xff, 0x9f, 0xff,
+                    0xbf, 0xff, 0xff, 0, 0, 0xbf, 0, 0,
+                ];
+                let index = (addr - 0xff10) as usize;
+                self.sound[index] | masks[index]
+            }
+            0xff30..=0xff3f => self.sound[(addr - 0xff10) as usize],
+            0xff46 => self.dma,
+            0xff40..=0xff4b => self.ppu.read(addr),
+            0xff80..=0xfffe => self.hram[(addr - 0xff80) as usize],
+            0xffff => self.ie,
+            _ => 0xff,
+        }
+    }
+
+    fn store(&mut self, addr: u16, value: u8) {
+        match addr {
+            0..=0x7fff => self.cart.configure(addr, value),
+            0x8000..=0x9fff if self.ppu.mode != 3 => {
+                self.ppu.vram[(addr & 0x1fff) as usize] = value
+            }
+            0xa000..=0xbfff => self.cart.write_ram(addr, value),
+            0xc000..=0xfdff => self.ram[(addr & 0x1fff) as usize] = value,
+            0xfe00..=0xfe9f if self.ppu.mode < 2 => self.ppu.oam[(addr & 0xff) as usize] = value,
+            0xff00 => {
+                let prev = self.joy();
+                self.joy_select = value & 0x30;
+                if prev & !self.joy() & 15 != 0 {
+                    self.interrupts |= 16;
+                }
+            }
+            0xff01 => self.sb = value,
+            0xff02 => {
+                self.sc = value & 0x81;
+                self.serial_left = if self.sc == 0x81 { 1024 } else { 0 };
+            }
+            0xff04 => {
+                let old = self.timer_signal();
+                self.div = 0;
+                self.timer_edge(old);
+            }
+            0xff05 => {
+                if self.timer_delay != 1 {
+                    self.tima = value;
+                    self.timer_delay = 0;
+                }
+            }
+            0xff06 => {
+                self.tma = value;
+                if self.timer_delay == 1 {
+                    self.tima = value;
+                }
+            }
+            0xff07 => {
+                let old = self.timer_signal();
+                self.tac = value & 7;
+                self.timer_edge(old);
+            }
+            0xff0f => self.interrupts = value & 31,
+            0xff26 => {
+                self.sound_on = value & 128 != 0;
+                if !self.sound_on {
+                    for i in 0..22 {
+                        self.sound[i] = 0;
+                    }
+                }
+            }
+            0xff10..=0xff25 if self.sound_on => self.sound[(addr - 0xff10) as usize] = value,
+            0xff30..=0xff3f => self.sound[(addr - 0xff10) as usize] = value,
+            0xff46 => {
+                self.dma = value;
+                self.dma_delay = 2;
+            }
+            0xff40..=0xff4b => self.interrupts |= self.ppu.write(addr, value),
+            0xff80..=0xfffe => self.hram[(addr - 0xff80) as usize] = value,
+            0xffff => self.ie = value,
+            _ => {}
+        }
+    }
+
+    fn tick(&mut self) {
+        self.cycles += 1;
+        if self.timer_delay != 0 {
+            self.timer_delay -= 1;
+            if self.timer_delay == 1 {
+                self.tima = self.tma;
+                self.interrupts |= 4;
+            }
+        }
+        self.div = self.div.wrapping_add(4);
+        if self.tac & 4 != 0 && self.div & (self.timer_bit() * 2 - 1) < 4 {
+            self.timer_fall();
+        }
+        self.interrupts |= self.ppu.tick(self.cycles);
+
+        if self.dma_delay != 0 {
+            self.dma_delay -= 1;
+            if self.dma_delay == 0 {
+                self.dma_source = if self.dma >= 0xe0 {
+                    self.dma.wrapping_sub(0x20)
+                } else {
+                    self.dma
+                };
+                self.dma_pos = 0;
+            }
+        }
+        self.dma_blocked = self.dma_pos < 160;
+        if self.dma_blocked {
+            let value = self.peek((self.dma_source as u16) << 8 | self.dma_pos);
+            self.ppu.oam[self.dma_pos as usize] = value;
+            self.dma_pos += 1;
+        }
+        if self.serial_left != 0 {
+            self.serial_left -= 1;
+            if self.serial_left == 0 {
+                self.serial.push(self.sb);
+                self.sb = 0xff;
+                self.sc &= 1;
+                self.interrupts |= 8;
+            }
+        }
+    }
+
+    fn device_budget(&self, target: u64) -> u64 {
+        if self.timer_delay != 0 || self.dma_delay != 0 || self.dma_blocked || self.dma_pos < 160 {
+            return 0;
+        }
+        let mut cycles = target.saturating_sub(self.cycles);
+        if self.tac & 4 != 0 {
+            let mask = self.timer_bit() * 2 - 1;
+            cycles = cycles.min(u64::from((mask - (self.div & mask)) / 4));
+        }
+        if self.serial_left != 0 {
+            cycles = cycles.min(u64::from(self.serial_left - 1));
+        }
+        cycles
+    }
+
+    fn advance_devices(&mut self, cycles: u64) {
+        self.cycles += cycles;
+        self.div = self.div.wrapping_add((cycles as u16).wrapping_mul(4));
+        if self.serial_left != 0 {
+            self.serial_left -= cycles as u16;
+        }
+    }
+}
+
+impl Bus for Machine {
+    fn read(&mut self, addr: u16) -> u8 {
+        self.tick();
+        if addr < 0x8000 {
+            return if self.dma_blocked { 0xff } else { self.cart.rom(addr) };
+        }
+        if self.dma_blocked {
+            if addr < 0xff80 && addr != 0xff46 {
+                return 0xff;
+            }
+        } else if (0xc000..=0xfdff).contains(&addr) {
+            return self.ram[(addr & 0x1fff) as usize];
+        }
+        if (0x8000..=0x9fff).contains(&addr) && self.ppu.mode == 3 {
+            return 0xff;
+        }
+        if (0xfe00..=0xfe9f).contains(&addr) && self.ppu.mode >= 2 {
+            return 0xff;
+        }
+        self.peek(addr)
+    }
+
+    fn write(&mut self, addr: u16, value: u8) {
+        self.tick();
+        if self.dma_blocked && addr < 0xff80 && addr != 0xff46 {
+            return;
+        }
+        self.store(addr, value);
+    }
+
+    fn idle(&mut self) {
+        self.tick();
+    }
+
+    fn idle_until(&mut self, target: u64) {
+        loop {
+            let budget = self.device_budget(target);
+            let skipped = self.ppu.advance_halted(self.cycles, budget);
+            if skipped != 0 {
+                self.advance_devices(skipped);
+            } else {
+                let quiet = budget.min(self.ppu.quiet_cycles());
+                if quiet > 1 {
+                    self.advance_devices(quiet);
+                    self.ppu.advance_quiet(quiet);
+                } else {
+                    self.idle();
+                }
+            }
+            if self.cycles >= target || self.pending() != 0 {
+                return;
+            }
+        }
+    }
+
+    fn repeat_ly_poll(&mut self, pc: u16, a: u8, f: u8, target: u64) {
+        let cycles = self.device_budget(target).min(self.ppu.ly_quiet_cycles());
+        if cycles < 8 || pc > 0x7ffa || a != self.ppu.read(0xff44) {
+            return;
+        }
+        let rom = &self.cart;
+        if rom.rom(pc) != 0xf0 || rom.rom(pc + 1) != 0x44 || rom.rom(pc + 2) != 0xfe
+            || rom.rom(pc + 5) != 0xfa
+        {
+            return;
+        }
+        let operand = rom.rom(pc + 3);
+        let zero = a == operand;
+        let carry = a < operand;
+        let half = a % 16 < operand % 16;
+        let flags = 0x40 | ((zero as u8) << 7) | ((half as u8) << 5) | ((carry as u8) << 4);
+        if f != flags {
+            return;
+        }
+        let taken = match rom.rom(pc + 4) {
+            0x20 => !zero,
+            0x28 => zero,
+            0x30 => !carry,
+            0x38 => carry,
+            _ => false,
+        };
+        if taken {
+            let mut remaining = cycles / 8 * 8;
+            while remaining != 0 {
+                let quiet = remaining.min(self.ppu.quiet_cycles());
+                if quiet != 0 {
+                    self.advance_devices(quiet);
+                    self.ppu.advance_quiet(quiet);
+                    remaining -= quiet;
+                } else {
+                    self.tick();
+                    remaining -= 1;
+                }
+            }
+        }
+    }
+
+    fn pending(&self) -> u8 {
+        self.ie & self.interrupts & 31
+    }
+    fn acknowledge(&mut self, mask: u8) {
+        self.interrupts &= !mask;
+    }
+}
