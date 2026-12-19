@@ -78,6 +78,16 @@ class VectorTest(unittest.TestCase):
             masked, _ = parallel.reset(options={"reset_mask": np.array([1, 0, 0, 1], dtype=bool)})
             self.assertTrue(parallel.observation_space.contains(masked))
 
+    def test_render_last_preserves_observations_across_frame_skips(self):
+        for skip in (1, 8, 17):
+            with self.subTest(skip=skip), GameBoyVectorEnv(
+                    ACID, 1, warmup=0, frame_skip=skip) as all_frames, GameBoyVectorEnv(
+                    ACID, 1, warmup=0, frame_skip=skip, render_last=True) as last:
+                np.testing.assert_array_equal(all_frames.reset()[0], last.reset()[0])
+                for i in range(32):
+                    actions = [i % len(ACTIONS)]
+                    np.testing.assert_array_equal(all_frames.step(actions)[0], last.step(actions)[0])
+
     def test_red_ram_brock_requires_both_flags_and_exploration_is_one_shot(self):
         ram = bytearray(0x2000)
         weights = RedWeights()

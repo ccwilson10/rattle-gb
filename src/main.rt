@@ -15,7 +15,7 @@ use std::time::Instant;
 fn advance(cpu: &mut Cpu, machine: &mut Machine, target: u64) -> Result<(), String> {
     while machine.cycles < target {
         let pc = cpu.pc;
-        if !cpu.step(machine) {
+        if !cpu.step(machine, target) {
             return Err(format!("invalid opcode at {pc:04x}"));
         }
     }
@@ -138,7 +138,7 @@ fn run() -> Result<(), String> {
                 return Err(String::from("Mooneye failure signature"));
             }
             let pc = cpu.pc;
-            if !cpu.step(&mut machine) {
+            if !cpu.step(&mut machine, target) {
                 return Err(format!("invalid opcode at {pc:04x}"));
             }
         }

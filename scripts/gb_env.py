@@ -24,6 +24,8 @@ def _library(path):
     signatures = {
         "new": (ptr, C.c_char_p, C.c_size_t, C.c_char_p, C.c_size_t, ptr),
         "step": (C.c_int32, ptr, C.c_uint8, C.c_uint32),
+        "step_observed": (C.c_int32, ptr, C.c_uint8, C.c_uint32, C.c_uint32),
+        "observe": (C.c_int32, ptr, C.c_uint8, C.c_uint32, C.c_bool, ptr),
         "frame": (None, ptr, C.c_bool, ptr),
         "ram": (None, ptr, ptr),
         "snapshot": (None, ptr),
@@ -109,15 +111,17 @@ class _Lane:
     def __init__(self, core, rom, save, reward):
         self.core, self.reward = core, reward
         self.obs = np.zeros(OBS_SHAPE, dtype=np.uint8)
+        self.obs_data = self.obs.ctypes.data
         self.ram = np.zeros(0x2000, dtype=np.uint8) if reward is not None else None
         error = C.create_string_buffer(256)
         self.handle = core.rg_new(rom, len(rom), save, len(save), error)
         if self.handle is None:
             raise ValueError(error.value.decode())
 
-    def advance(self, buttons, frames):
+    def advance(self, buttons, frames, until_observation=None):
         if frames:
-            pc = self.core.rg_step(self.handle, buttons, frames)
+            pc = (self.core.rg_step(self.handle, buttons, frames) if until_observation is None
+                  else self.core.rg_step_observed(self.handle, buttons, frames, until_observation))
             if pc >= 0:
                 raise RuntimeError(f"invalid opcode at {pc:04x}")
 
@@ -127,15 +131,20 @@ class _Lane:
 
     def reset(self):
         self.core.rg_reset(self.handle)
-        self.core.rg_frame(self.handle, False, self.obs.ctypes.data)
+        self.core.rg_frame(self.handle, False, self.obs_data)
         self.obs[1] = self.obs[0]
         self.age, self.total = 0, 0.0
         return self.reward.reset(self.read_ram()) if self.reward is not None else {}
 
-    def step(self, action, skip, limit, capture):
-        self.play(action, skip, capture)
-        self.obs[1] = self.obs[0]
-        self.core.rg_frame(self.handle, False, self.obs.ctypes.data)
+    def step(self, action, skip, limit, capture, render_last):
+        if capture is None:
+            pc = self.core.rg_observe(self.handle, BUTTONS[action], skip, render_last, self.obs_data)
+            if pc >= 0:
+                raise RuntimeError(f"invalid opcode at {pc:04x}")
+        else:
+            self.play(action, skip, capture, render_last)
+            self.obs[1] = self.obs[0]
+            self.core.rg_frame(self.handle, False, self.obs_data)
         reward, terminated, info = (
             self.reward.step(self.read_ram()) if self.reward is not None else (0.0, False, {})
         )
@@ -148,11 +157,14 @@ class _Lane:
             info = dict(self.reset(), final_obs=final_obs, final_info=final_info)
         return self.obs, reward, terminated, truncated, info
 
-    def play(self, action, skip, capture=None):
+    def play(self, action, skip, capture=None, render_last=False):
         if capture is None:
-            self.advance(BUTTONS[action], max(1, skip - 1))
-            if skip > 1:
-                self.advance(0, 1)
+            buttons = BUTTONS[action]
+            if buttons == 0 or skip == 1:
+                self.advance(buttons, skip, skip if render_last else None)
+            else:
+                self.advance(buttons, skip - 1, skip if render_last else None)
+                self.advance(0, 1, 1 if render_last else None)
         else:
             frame = np.empty((144, 160), dtype=np.uint8)
             for i in range(skip):
@@ -168,7 +180,8 @@ class GameBoyVectorEnv(VectorEnv):
     render_mode = None
 
     def __init__(self, rom, num_envs=8, *, core=CORE, workers=None, frame_skip=8, max_steps=8192,
-                 warmup=120, battery_save=None, start_actions=(), reward_factory=None, capture=None):
+                 warmup=120, battery_save=None, start_actions=(), reward_factory=None, capture=None,
+                 render_last=False):
         if min(num_envs, frame_skip, max_steps) < 1 or warmup < 0 or max(warmup, frame_skip) > 2**32 - 1:
             raise ValueError("invalid batch size, time limit, frame skip or warmup")
         if workers is not None and workers < 1:
@@ -177,6 +190,7 @@ class GameBoyVectorEnv(VectorEnv):
             raise ValueError("frame capture requires one lane")
         self.num_envs, self.frame_skip, self.max_steps = num_envs, frame_skip, max_steps
         self.capture = capture
+        self.render_last = render_last
         self.single_action_space = gym.spaces.Discrete(len(ACTIONS))
         self.single_observation_space = gym.spaces.Box(0, 255, OBS_SHAPE, dtype=np.uint8)
         self.action_space = batch_space(self.single_action_space, num_envs)
@@ -257,10 +271,20 @@ class GameBoyVectorEnv(VectorEnv):
         if not self._ready:
             raise gym.error.ResetNeeded("reset the environment before stepping")
         actions = np.asarray(actions)
+        if self.num_envs == 1 and actions.dtype.kind in "iu" and actions.shape == (1,):
+            action = int(actions[0])
+            if not 0 <= action < len(ACTIONS):
+                raise ValueError("expected one discrete button action per lane")
+            obs, reward, terminated, truncated, info = self._lanes[0].step(
+                action, self.frame_skip, self.max_steps, self.capture, self.render_last)
+            infos = {}
+            self._add_info(infos, info, 0)
+            return (obs[np.newaxis].copy(), np.asarray([reward], dtype=np.float32),
+                    np.asarray([terminated]), np.asarray([truncated]), infos)
         if actions.dtype.kind not in "iu" or not self.action_space.contains(actions):
             raise ValueError("expected one discrete button action per lane")
         results = self._map(lambda i: self._lanes[i].step(
-            actions[i], self.frame_skip, self.max_steps, self.capture))
+            actions[i], self.frame_skip, self.max_steps, self.capture, self.render_last))
         obs, rewards, terminated, truncated, lane_infos = zip(*results)
         infos = {}
         for i, info in enumerate(lane_infos):

@@ -86,12 +86,25 @@ pub unsafe extern "C" fn rg_reset(emulator: *mut Emulator) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rg_step(emulator: *mut Emulator, buttons: u8, frames: u32) -> i32 {
-    let state = &mut unsafe { &mut *emulator }.state;
+    advance(&mut unsafe { &mut *emulator }.state, buttons, frames, None)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_step_observed(
+    emulator: *mut Emulator, buttons: u8, frames: u32, until_observation: u32,
+) -> i32 {
+    advance(&mut unsafe { &mut *emulator }.state, buttons, frames, Some(until_observation))
+}
+
+fn advance(state: &mut State, buttons: u8, frames: u32, until_observation: Option<u32>) -> i32 {
+    state.machine.ppu.render_after = until_observation.map_or(0, |count| {
+        (state.target + u64::from(count.max(frames)) * FRAME_CYCLES).saturating_sub(FRAME_CYCLES)
+    });
     state.machine.set_buttons(buttons);
     state.target += u64::from(frames) * FRAME_CYCLES;
     while state.machine.cycles < state.target {
         let pc = state.cpu.pc;
-        if !state.cpu.step(&mut state.machine) {
+        if !state.cpu.step(&mut state.machine, state.target) {
             return i32::from(pc);
         }
     }
@@ -118,6 +131,30 @@ pub unsafe extern "C" fn rg_frame(emulator: *const Emulator, full: bool, output:
             }
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_observe(
+    emulator: *mut Emulator, buttons: u8, frames: u32, render_last: bool, output: *mut u8,
+) -> i32 {
+    let held = if buttons == 0 || frames <= 1 { frames } else { frames - 1 };
+    let status = {
+        let state = &mut unsafe { &mut *emulator }.state;
+        let status = advance(state, buttons, held, render_last.then_some(frames));
+        if status < 0 && held < frames {
+            advance(state, 0, 1, render_last.then_some(1))
+        } else {
+            status
+        }
+    };
+    if status < 0 {
+        let size = WIDTH * HEIGHT / 4;
+        unsafe {
+            output.add(size).copy_from_nonoverlapping(output, size);
+            rg_frame(emulator, false, output);
+        }
+    }
+    status
 }
 
 #[unsafe(no_mangle)]

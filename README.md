@@ -16,7 +16,7 @@ git -C ../rattle checkout --detach 3237c1496bb7566637d2bacf51c67d8c984d4e56
 bash scripts/build.sh
 ```
 
-`scripts/build.sh` requests Rattle's `-O3` backend. Set `RATTLE_ROOT` if the compiler checkout is elsewhere. This proof of concept uses `--unproved`: Rattle checks no proofs, and the ROM tests do not constitute formal verification.
+`scripts/build.sh` requests Rattle's `-O3` backend. Set `RATTLE_ROOT` if the compiler checkout is elsewhere.
 
 ## Play and record
 
@@ -49,7 +49,37 @@ The benchmark measures emulation plus scanline rendering, without window, pacing
 | All Mooneye acceptance (`--survey`, includes other models) | 44/75 |
 | SDL/FFmpeg capture via dummy video driver | Pass; 120 H.264 frames at 640×576 |
 
-Over 3,000 uncapped frames on an Intel Xeon test machine, the comparison binary measured about **3,560 FPS** on dmg-acid2 and **3,120 FPS** on blargg cpu_instrs. There is no Rattle-compiled FPS measurement yet.
+### Last-frame-only benchmark
+
+This is a **rustc comparison**, not a Rattle compiler result. On an eight-vCPU Intel Xeon host, the v3 adapter and stock PyBoy 2.9.0 fast mode ran 40 interleaved timed trials plus 20 split-call controls (five per workload, backend and lane count). The table shows median emulated FPS:
+
+| Local homebrew workload | Lanes / vCPUs | Rattle GB fused | PyBoy fast | Rattle GB split calls |
+| --- | ---: | ---: | ---: | ---: |
+| Scrolltest | 1 / 1 | 36,269 | 18,292 | 33,087 |
+| Scrolltest | 64 / 8 | 116,558 | 59,760 | 117,145 |
+| HALT until VBlank | 1 / 1 | 102,159 | 88,167 | 104,073 |
+| HALT until VBlank | 64 / 8 | 246,794 | 184,400 | 189,378 |
+
+Each no-input step advances eight frames, renders only the last, and returns a stack of two 80×72 grayscale observations. After untimed boot alignment, every checked WRAM byte and pixel matched PyBoy. The fused adapter advances and writes the observation in one native call; the split control uses separate advance and frame readback calls. HALT at 64 lanes was 1.34× PyBoy end-to-end, but approximately tied with split calls. Single-lane HALT ranges also overlapped. This does not measure isolated core speed or predict performance on commercial cartridges.
+
+With the fixtures from `scripts/fetch-tests.sh` and Python packages NumPy, Gymnasium 1.4.0 and PyBoy 2.9.0 installed:
+
+```sh
+bash scripts/build.sh rl
+python3 scripts/scrolltest.py
+python3 scripts/scrolltest.py --halt
+python3 tests/verify_rl.py
+bash tests/trace-render.sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 scripts/benchmark.py \
+  --split-control --rom build/scrolltest.gb --rom build/haltframe.gb \
+  --repeats 5 --single-frames 16384 --multi-frames 65536
+```
+
+Use `--verify-only` for PyBoy state and pixel checks without running the timed comparison. The differential test compares the batched and cycle-by-cycle bus paths at every frame boundary and checks pixels at every observation.
+
+### Formal proof status
+
+No emulator code is formally proved yet. The Rattle build currently uses `--unproved`; CPU instruction semantics and bus effects, memory-map bounds, panic freedom, and the timing and rendering shortcuts are not formally verified. The ROM tests and differential checks are empirical.
 
 ## Limits
 

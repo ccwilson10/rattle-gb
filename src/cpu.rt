@@ -9,6 +9,10 @@ pub trait Bus {
     fn read(&mut self, addr: u16) -> u8;
     fn write(&mut self, addr: u16, value: u8);
     fn idle(&mut self);
+    fn idle_until(&mut self, _target: u64) {
+        self.idle();
+    }
+    fn repeat_ly_poll(&mut self, _pc: u16, _a: u8, _f: u8, _target: u64) {}
     fn pending(&self) -> u8;
     fn acknowledge(&mut self, mask: u8);
 }
@@ -218,7 +222,7 @@ impl Cpu {
         }
     }
 
-    pub fn step<B: Bus>(&mut self, bus: &mut B) -> bool {
+    pub fn step<B: Bus>(&mut self, bus: &mut B, target: u64) -> bool {
         let pending = bus.pending();
         if pending != 0 {
             self.halted = false;
@@ -244,7 +248,7 @@ impl Cpu {
             }
         }
         if self.halted {
-            bus.idle();
+            bus.idle_until(target);
             return true;
         }
         let op = bus.read(self.pc) as usize;
@@ -279,6 +283,9 @@ impl Cpu {
                         if y == 3 || self.cond(y - 4) {
                             bus.idle();
                             self.pc = self.pc.wrapping_add(offset as i16 as u16);
+                            if y != 3 && offset == -6 && !self.ime && !enable_ime {
+                                bus.repeat_ly_poll(self.pc, self.r[7], self.f, target);
+                            }
                         }
                     }
                 },
