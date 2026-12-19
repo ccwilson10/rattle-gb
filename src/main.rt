@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+mod cart;
+mod cpu;
+mod machine;
+mod ppu;
+
+use cart::Cart;
+use cpu::Cpu;
+use machine::{FRAME_CYCLES, Machine};
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::time::Instant;
+
+fn advance(cpu: &mut Cpu, machine: &mut Machine, target: u64) -> Result<(), String> {
+    while machine.cycles < target {
+        let pc = cpu.pc;
+        if !cpu.step(machine) {
+            return Err(format!("invalid opcode at {pc:04x}"));
+        }
+    }
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let mut args = std::env::args_os();
+    args.next();
+    let Some(mode_arg) = args.next() else {
+        return Err(usage());
+    };
+    let Some(mode) = mode_arg.as_os_str().to_str() else {
+        return Err(usage());
+    };
+    let Some(path) = args.next() else {
+        return Err(usage());
+    };
+    let mut frames = 0u64;
+    let mut output = None;
+    let mut save = None;
+    match mode {
+        "bench" | "serial" | "mooneye" | "frame" => {
+            let Some(count) = args.next() else {
+                return Err(usage());
+            };
+            frames = count
+                .as_os_str()
+                .to_str()
+                .ok_or_else(|| String::from("invalid frame count"))?
+                .parse::<u64>()
+                .map_err(|_| String::from("invalid frame count"))?;
+            if frames == 0 || frames > 10000000 {
+                return Err(String::from("frame count out of range"));
+            }
+            if mode == "frame" {
+                output = args.next();
+                if output.is_none() {
+                    return Err(usage());
+                }
+            }
+        }
+        "stream" => save = args.next(),
+        _ => return Err(usage()),
+    }
+    if args.next().is_some() {
+        return Err(usage());
+    }
+
+    let source = std::fs::read(path.as_os_str()).map_err(|e| format!("cannot read ROM: {e}"))?;
+    let cart = Cart::new(source).map_err(String::from)?;
+    let mut machine = Machine::new(cart);
+    let mut cpu = Cpu::after_boot();
+    if mode == "stream" {
+        if let Some(path) = &save {
+            if machine.cart.battery {
+                match std::fs::read(path.as_os_str()) {
+                    Ok(data) => {
+                        if data.len() != machine.cart.ram.len() {
+                            return Err(String::from(
+                                "save file size does not match cartridge RAM",
+                            ));
+                        }
+                        machine.cart.ram = data;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("cannot load save: {e}")),
+                }
+            }
+        }
+        let mut input = std::io::stdin().lock();
+        let mut display = std::io::stdout().lock();
+        let mut buttons = [0];
+        let mut target = FRAME_CYCLES;
+        while input
+            .read(&mut buttons)
+            .map_err(|e| format!("cannot read input: {e}"))?
+            != 0
+        {
+            machine.set_buttons(buttons[0]);
+            advance(&mut cpu, &mut machine, target)?;
+            target += FRAME_CYCLES;
+            display
+                .write_all(&machine.ppu.pixels)
+                .map_err(|e| format!("cannot write frame: {e}"))?;
+            display
+                .flush()
+                .map_err(|e| format!("cannot flush frame: {e}"))?;
+        }
+        if let Some(path) = save {
+            if machine.cart.battery {
+                save_ram(&path, machine.cart.ram.as_slice())
+                    .map_err(|e| format!("cannot save: {e}"))?;
+            }
+        }
+        return Ok(());
+    }
+    if mode == "mooneye" {
+        let target = frames * FRAME_CYCLES;
+        while machine.cycles < target {
+            if machine.peek(cpu.pc) == 0x40
+                && cpu.r[0] == 3
+                && cpu.r[1] == 5
+                && cpu.r[2] == 8
+                && cpu.r[3] == 13
+                && cpu.r[4] == 21
+                && cpu.r[5] == 34
+            {
+                println!("PASS");
+                return Ok(());
+            }
+            if machine.peek(cpu.pc) == 0x40
+                && cpu.r[0] == 0x42
+                && cpu.r[1] == 0x42
+                && cpu.r[2] == 0x42
+                && cpu.r[3] == 0x42
+                && cpu.r[4] == 0x42
+                && cpu.r[5] == 0x42
+            {
+                return Err(String::from("Mooneye failure signature"));
+            }
+            let pc = cpu.pc;
+            if !cpu.step(&mut machine) {
+                return Err(format!("invalid opcode at {pc:04x}"));
+            }
+        }
+        return Err(String::from("Mooneye signature timeout"));
+    }
+    let start = Instant::now();
+    advance(&mut cpu, &mut machine, frames * FRAME_CYCLES)?;
+    let micros = start.elapsed().as_micros();
+    match mode {
+        "bench" => println!("{frames} frames, {micros} us"),
+        "serial" => std::io::stdout()
+            .write_all(machine.serial.as_slice())
+            .map_err(|e| format!("cannot write serial: {e}"))?,
+        _ => {
+            if let Some(path) = output {
+                std::fs::write(path.as_os_str(), &machine.ppu.pixels[..])
+                    .map_err(|e| format!("cannot write frame: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn save_ram(path: &OsString, ram: &[u8]) -> std::io::Result<()> {
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(format!(".tmp-{}", std::process::id()).as_str());
+    let mut file = std::fs::File::create_new(temp.as_os_str())?;
+    let written = file.write_all(ram);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(temp.as_os_str(), path.as_os_str()));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp.as_os_str());
+    }
+    result
+}
+
+fn usage() -> String {
+    String::from(
+        "usage: rattle-gb bench|serial|mooneye ROM FRAMES; frame ROM FRAMES OUTPUT; stream ROM [SAVE]",
+    )
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("rattle-gb: {error}");
+        std::process::exit(1);
+    }
+}
