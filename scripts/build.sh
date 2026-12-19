@@ -20,13 +20,22 @@ case "${1:-rattle}" in
             "std=$root/library/std/src/lib.rt,core,access,alloc,global,heap,os" \
             "rattle_gb=src/main.rt,core,std"
         ;;
-    rustc)
-        mkdir -p build/rustc-src
+    rustc|rl)
+        source_dir="build/$1-src"
+        mkdir -p "$source_dir"
         for source in src/*.rt; do
             name=${source##*/}
-            sed '/^#!\[dialect(Rust)\]$/d' "$source" > "build/rustc-src/${name%.rt}.rs"
+            sed '/^#!\[dialect(Rust)\]$/d' "$source" > "$source_dir/${name%.rt}.rs"
         done
-        rustc --edition 2024 -C opt-level=3 build/rustc-src/main.rs -o build/rattle-gb-rustc
+        if [[ $1 == rl ]]; then
+            # Snapshots are only needed by the rustc RL adapter.
+            sed -i '/^pub struct \(Cart\|Cpu\|Machine\|Ppu\) {/i #[derive(Clone)]' \
+                "$source_dir"/{cart,cpu,machine,ppu}.rs
+            cp src/rl.rs "$source_dir/rl.rs"
+            rustc --edition 2024 --crate-type cdylib -C opt-level=3 "$source_dir/rl.rs" -o build/librattle_gb_rl.so
+        else
+            rustc --edition 2024 -C opt-level=3 "$source_dir/main.rs" -o build/rattle-gb-rustc
+        fi
         ;;
-    *) printf 'usage: %s [rattle|rustc]\n' "$0" >&2; exit 1 ;;
+    *) printf 'usage: %s [rattle|rustc|rl]\n' "$0" >&2; exit 1 ;;
 esac

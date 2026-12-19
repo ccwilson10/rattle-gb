@@ -53,4 +53,25 @@ Over 3,000 uncapped frames on an Intel Xeon test machine, the comparison binary 
 
 ## Limits
 
-ROM-only, MBC1, MBC2, MBC3 without RTC, and MBC5 cartridges are supported; rumble output, RTC, CGB/SGB features, serial link peers and audio synthesis are not. The DMG starts from a simulated post-boot state. The renderer is scanline-based rather than a dot-accurate pixel FIFO. The full Mooneye survey reports known failures in exact PPU, timer, boot, and CPU bus timing rather than treating them as passes. No commercial cartridge was used for verification.
+ROM-only, MBC1, MBC2, MBC3 without RTC, and MBC5 cartridges are supported; rumble output, RTC, CGB/SGB features, serial link peers and audio synthesis are not. The DMG starts from a simulated post-boot state. The renderer is scanline-based rather than a dot-accurate pixel FIFO. The full Mooneye survey reports known failures in exact PPU, timer, boot, and CPU bus timing rather than treating them as passes. The automated verification suite uses no commercial cartridges.
+
+## PPO training
+
+This proof of concept builds a separate **rustc** shared library from the emulator core; it does not require the Rattle compiler. Independent Gymnasium lanes run in-process on native threads. Each action holds one button, then releases it, across eight frames by default. The policy sees the latest two grayscale frames at 80×72 and has about 2 MB of FP32 parameters.
+
+```sh
+python3 -m pip install 'gymnasium>=1.1,<2' 'torch>=2.6'
+bash scripts/build.sh rl
+bash scripts/fetch-tests.sh
+python3 tests/verify_rl.py
+python3 tests/verify_rl.py --bench 200
+```
+
+For Pokémon Red, set `ROM` to your own local cartridge file and keep it and any saves out of git. Use `--reward red` for English Red/Blue WRAM rewards (exploration, party levels and HP, events, and badges). Episodes finish when both the Brock event and Boulder Badge are set; time limits instead truncate. No Pokémon ROM, saves, or trained policy are supplied.
+
+```sh
+python3 scripts/train_ppo.py train "$ROM" --reward red --checkpoint "$HOME/red-ppo.pt"
+python3 scripts/train_ppo.py record "$ROM" --reward red --checkpoint "$HOME/red-ppo.pt" --output "$HOME/red-ppo.mp4"
+```
+
+Training logs JSON progress and selects CUDA when available (`--device cpu` forces CPU). `--resume` reloads model and optimizer weights into a fresh rollout. To start after the intro, pass `--start-actions` with a local file of whitespace-separated button names (`noop`, directions, `a`, `b`, `select`, `start`); the environment snapshots the full machine after replaying them. `--battery-save` optionally imports cartridge SRAM without writing back, and `--reward-weights` takes a JSON object with overrides for `tile`, `route`, `level`, `hp`, `event`, `badge`, or `brock`. Use the same start and action settings when recording.
