@@ -121,11 +121,14 @@ class VectorTest(unittest.TestCase):
         before = policy.critic.bias.detach().clone()
         with tempfile.TemporaryDirectory() as directory, GameBoyVectorEnv(ACID, 2, max_steps=2) as env:
             path = Path(directory) / "policy.pt"
+            sibling = path.with_name(path.name + ".tmp")
+            sibling.write_bytes(b"existing temporary file")
             args = SimpleNamespace(seed=0, rollout=4, updates=1, epochs=1, minibatch=4,
                                    save_every=1, checkpoint=path)
             optimizer = torch.optim.Adam(policy.parameters(), lr=2.5e-4)
             train(env, policy, optimizer, args, torch.device("cpu"))
             saved = torch.load(path, weights_only=True)
+            self.assertEqual(sibling.read_bytes(), b"existing temporary file")
             self.assertEqual(saved["steps"], 8)
             self.assertTrue(torch.isfinite(saved["model"]["actor.weight"]).all())
             self.assertFalse(torch.equal(before, saved["model"]["critic.bias"]))

@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 
 import numpy as np
@@ -126,9 +127,14 @@ def train(env, model, optimizer, args, device, steps=0):
         )), flush=True)
         progress.returns.clear()
         if update % args.save_every == 0 or update == args.updates:
-            temporary = args.checkpoint.with_name(args.checkpoint.name + ".tmp")
-            torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), steps=steps), temporary)
-            temporary.replace(args.checkpoint)
+            temporary = tempfile.NamedTemporaryFile(dir=args.checkpoint.parent, suffix=".tmp", delete=False)
+            path = Path(temporary.name)
+            try:
+                with temporary:
+                    torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), steps=steps), temporary)
+                path.replace(args.checkpoint)
+            finally:
+                path.unlink(missing_ok=True)
 
 
 def environment(args, *, capture=None):
