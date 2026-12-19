@@ -1,6 +1,7 @@
 import ctypes as C
 import os
 from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from pathlib import Path
 
 import gymnasium as gym
@@ -36,6 +37,74 @@ def _library(path):
         function.restype = restype
         function.argtypes = argtypes
     return core
+
+
+@dataclass(frozen=True)
+class RedWeights:
+    tile: float = 0.02
+    route: float = 1.0
+    level: float = 0.25
+    hp: float = 0.05
+    event: float = 0.2
+    badge: float = 8.0
+    brock: float = 8.0
+
+
+class RedReward:
+    # English Red/Blue layout: pret/pokered ram/wram.asm and constants/{map,event}_constants.asm.
+    BROCK_EVENT = 0x77
+    ROUTE = (0x00, 0x0C, 0x01, 0x0D, 0x32, 0x33, 0x2F, 0x02, 0x36)
+    STAGE = {map_id: i + 1 for i, map_id in enumerate(ROUTE)}
+
+    def __init__(self, weights=RedWeights()):
+        self.weights = weights
+
+    def read(self, ram):
+        def byte(addr):
+            return int(ram[addr - 0xC000])
+
+        def word(addr):
+            return 256 * byte(addr) + byte(addr + 1)
+
+        map_id, y, x = (byte(addr) for addr in (0xD35E, 0xD361, 0xD362))
+        count = byte(0xD163)
+        party = [
+            (byte(addr + 33), word(addr + 1), word(addr + 34))
+            for addr in (0xD16B + 44 * i for i in range(count if count <= 6 else 0))
+        ]
+        levels = sum(level for level, _, _ in party)
+        hp = sum(min(hp, maximum) for _, hp, maximum in party) / max(1, sum(m for _, _, m in party))
+        events = int.from_bytes(ram[0x1747:0x1887], "little")
+        badges = byte(0xD356)
+        brock = bool(events & (1 << self.BROCK_EVENT))
+        stage = self.STAGE.get(map_id, 0)
+        info = dict(map_id=map_id, route_stage=stage, party_levels=levels, hp=hp,
+                    badges=badges.bit_count(), boulder_badge=bool(badges & 1), brock_defeated=brock)
+        return (map_id, y, x), stage, max(0, levels - 5), hp, events, badges, brock, info
+
+    def reset(self, ram):
+        tile, self.stage, self.level, self.hp, self.events, self.badges, _, info = self.read(ram)
+        self.tiles = {tile}
+        return info
+
+    def step(self, ram):
+        tile, stage, level, hp, events, badges, brock, info = self.read(ram)
+        new_events, new_badges = events & ~self.events, badges & ~self.badges
+        brock_flag = 1 << self.BROCK_EVENT
+        w = self.weights
+        reward = (
+            w.tile * (tile not in self.tiles)
+            + w.route * max(0, stage - self.stage)
+            + w.level * max(0, level - self.level)
+            + w.hp * (hp - self.hp)
+            + w.event * (new_events & ~brock_flag).bit_count()
+            + w.badge * new_badges.bit_count()
+            + w.brock * bool(new_events & brock_flag)
+        )
+        self.tiles.add(tile)
+        self.stage, self.level, self.hp = max(stage, self.stage), max(level, self.level), hp
+        self.events, self.badges = self.events | events, self.badges | badges
+        return reward, brock and bool(badges & 1), info
 
 
 class _Lane:

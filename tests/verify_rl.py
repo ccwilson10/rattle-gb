@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
+import argparse
 from pathlib import Path
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 
 import gymnasium as gym
 import numpy as np
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from gb_env import ACTIONS, OBS_SHAPE, GameBoyVectorEnv
+from gb_env import ACTIONS, OBS_SHAPE, GameBoyVectorEnv, RedReward, RedWeights
+from train_ppo import Policy, advantages, train
 from verify import ROMS, write_fixture
 
 
@@ -83,6 +88,80 @@ class VectorTest(unittest.TestCase):
                     actions = [i % len(ACTIONS)]
                     np.testing.assert_array_equal(all_frames.step(actions)[0], last.step(actions)[0])
 
+    def test_red_ram_brock_requires_both_flags_and_exploration_is_one_shot(self):
+        ram = bytearray(0x2000)
+        weights = RedWeights()
+        reward = RedReward(weights)
+        reward.reset(ram)
+        ram[0x1361] = 4
+        self.assertAlmostEqual(reward.step(ram)[0], weights.tile)
+        self.assertEqual(reward.step(ram)[0], 0)
+        ram[0x135E] = 0x33
+        self.assertGreater(reward.step(ram)[0], weights.route)
+        ram[0x1163], ram[0x118C] = 1, 6
+        ram[0x116D], ram[0x118E] = 10, 20
+        _, _, info = reward.step(ram)
+        self.assertEqual(info["party_levels"], 6)
+        self.assertEqual(info["hp"], 0.5)
+        ram[0x1755] = 0x80
+        event, won, info = reward.step(ram)
+        self.assertEqual(event, weights.brock)
+        self.assertFalse(won)
+        self.assertTrue(info["brock_defeated"])
+        ram[0x1356] = 1
+        badge, won, info = reward.step(ram)
+        self.assertEqual(badge, weights.badge)
+        self.assertTrue(won)
+        self.assertTrue(info["boulder_badge"])
+        self.assertEqual(reward.step(ram)[0], 0)
+
+    def test_gae_uses_truncation_value_but_does_not_cross_reset(self):
+        t = torch.tensor
+        actual = advantages(t([[1.], [2.], [3.]]), t([[0.], [1.], [1.]]),
+                            t([[1.], [4.], [9.]]), t([[False], [False], [True]]),
+                            t([[False], [True], [False]]), gamma=0.5, lam=1)
+        torch.testing.assert_close(actual, t([[3.], [3.], [2.]]))
+
+    def test_cpu_ppo_updates_and_checkpoint(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(0)
+        policy = Policy()
+        count = sum(p.numel() for p in policy.parameters())
+        self.assertLess(abs(count * 4 - 2_000_000), 100_000)
+        before = policy.critic.bias.detach().clone()
+        with tempfile.TemporaryDirectory() as directory, GameBoyVectorEnv(ACID, 2, max_steps=2) as env:
+            path = Path(directory) / "policy.pt"
+            sibling = path.with_name(path.name + ".tmp")
+            sibling.write_bytes(b"existing temporary file")
+            args = SimpleNamespace(seed=0, rollout=4, updates=1, epochs=1, minibatch=4,
+                                   save_every=1, checkpoint=path)
+            optimizer = torch.optim.Adam(policy.parameters(), lr=2.5e-4)
+            train(env, policy, optimizer, args, torch.device("cpu"))
+            saved = torch.load(path, weights_only=True)
+            self.assertEqual(sibling.read_bytes(), b"existing temporary file")
+            self.assertEqual(saved["steps"], 8)
+            self.assertTrue(torch.isfinite(saved["model"]["actor.weight"]).all())
+            self.assertFalse(torch.equal(before, saved["model"]["critic.bias"]))
+
+
+def benchmark(n_steps):
+    for workers, sizes in ((1, (1, 4, 16)), (2, (4, 16))):
+        for size in sizes:
+            with GameBoyVectorEnv(ACID, size, workers=workers) as env:
+                env.reset()
+                actions = np.zeros(size, dtype=np.int64)
+                start = time.perf_counter()
+                for _ in range(n_steps):
+                    env.step(actions)
+                rate = size * n_steps / (time.perf_counter() - start)
+                print(f"{size:2} lanes / {workers} worker(s): {rate:,.0f} env steps/s (8 frames/step)")
+
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bench", type=int, metavar="BATCH_STEPS")
+    args = parser.parse_args()
+    if args.bench:
+        benchmark(args.bench)
+    else:
+        unittest.main(argv=[sys.argv[0]], verbosity=2)
