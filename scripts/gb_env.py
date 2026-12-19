@@ -108,8 +108,8 @@ class RedReward:
 class _Lane:
     def __init__(self, core, rom, save, reward):
         self.core, self.reward = core, reward
-        self.obs = np.empty(OBS_SHAPE, dtype=np.uint8)
-        self.ram = np.empty(0x2000, dtype=np.uint8) if reward is not None else None
+        self.obs = np.zeros(OBS_SHAPE, dtype=np.uint8)
+        self.ram = np.zeros(0x2000, dtype=np.uint8) if reward is not None else None
         error = C.create_string_buffer(256)
         self.handle = core.rg_new(rom, len(rom), save, len(save), error)
         if self.handle is None:
